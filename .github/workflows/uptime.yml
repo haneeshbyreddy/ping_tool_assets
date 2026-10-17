@@ -1,0 +1,82 @@
+name: uptime
+
+# The outside alarm: if the box behind hansanet.in dies, central cannot page, so this does.
+# It pages on a change only (up to down, down to up). The last state lives in the Actions
+# cache and is saved only after a page went out, so a failed send is retried next run.
+# Lives in the public repo because a 5-minute schedule would eat the private repo's minutes.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "URL to check (a bad one tests the DOWN page; the next scheduled run sends RECOVERED)"
+        default: "https://hansanet.in/healthz"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uptime
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The key never exists, so restore-keys hands back the newest saved state.
+      - uses: actions/cache/restore@v4
+        with:
+          path: .uptime
+          key: uptime-${{ github.run_id }}
+          restore-keys: uptime-
+
+      - id: probe
+        shell: bash
+        env:
+          URL: ${{ inputs.url || 'https://hansanet.in/healthz' }}
+        run: |
+          check() { curl -fsS -m 20 "$URL" | grep -q '"ok": *true'; }
+          if check || { sleep 30; check; }; then now=up; else now=down; fi
+          was=$(cat .uptime/state 2>/dev/null || echo up)
+          echo "now=$now" >> "$GITHUB_OUTPUT"
+          echo "was=$was" >> "$GITHUB_OUTPUT"
+          echo "was $was, now $now"
+
+      # wisp_alert1 is central's legacy page template: four slots, subject, status, detail, time.
+      - if: steps.probe.outputs.now != steps.probe.outputs.was
+        shell: bash
+        env:
+          WA_TOKEN: ${{ secrets.WA_TOKEN }}
+          WA_PHONE_ID: ${{ secrets.WA_PHONE_ID }}
+          WA_TO: ${{ secrets.WA_TO }}
+          NOW: ${{ steps.probe.outputs.now }}
+          URL: ${{ inputs.url || 'https://hansanet.in/healthz' }}
+        run: |
+          if [ "$NOW" = down ]; then
+            status=DOWN; detail="$URL did not answer twice from GitHub; nothing else can page"
+          else
+            status=RECOVERED; detail="$URL answers again"
+          fi
+          when=$(TZ=Asia/Kolkata date '+%d %b %Y %H:%M IST')
+          body=$(jq -nc --arg to "$WA_TO" --arg s "$status" --arg d "$detail" --arg t "$when" '{
+            messaging_product: "whatsapp", to: $to, type: "template",
+            template: {name: "wisp_alert1", language: {code: "en"}, components: [{type: "body",
+              parameters: [{type:"text",text:"HansaNet central"},{type:"text",text:$s},
+                           {type:"text",text:$d},{type:"text",text:$t}]}]}}')
+          curl -sS --fail-with-body -m 30 -o reply.json -H "Authorization: Bearer $WA_TOKEN" \
+            -H 'Content-Type: application/json' -d "$body" \
+            "https://graph.facebook.com/v20.0/$WA_PHONE_ID/messages" \
+            || { cat reply.json 2>/dev/null; exit 1; }
+          mkdir -p .uptime && echo "$NOW" > .uptime/state
+
+      - if: steps.probe.outputs.now != steps.probe.outputs.was
+        uses: actions/cache/save@v4
+        with:
+          path: .uptime
+          key: uptime-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # A red run while down also makes GitHub email him, a second channel for free.
+      - if: steps.probe.outputs.now == 'down'
+        run: exit 1
